@@ -1,0 +1,6 @@
+gradio>=6
+click>=8.2
+groq
+gtts
+edge-tts
+python-dotenv
