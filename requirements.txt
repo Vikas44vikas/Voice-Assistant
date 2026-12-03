@@ -4,4 +4,4 @@ groq
 gtts
 edge-tts
 python-dotenv
-edge-tts gradio
+
