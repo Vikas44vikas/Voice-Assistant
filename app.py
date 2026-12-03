@@ -2,6 +2,7 @@ import os
 from dotenv import load_dotenv
 load_dotenv(override=True)
 
+import base64
 import re
 import tempfile
 from pathlib import Path
@@ -39,7 +40,7 @@ VOICES = {
 DEFAULT_VOICE = next(iter(VOICES))
 
 CSS = """
-.gradio-container { max-width: 1100px !important; margin: 0 auto !important; }
+.gradio-container { max-width: 760px !important; margin: 0 auto !important; }
 #header {
     padding: 22px 26px; border-radius: 16px;
     background: linear-gradient(120deg, #4f46e5, #7c3aed);
@@ -130,6 +131,16 @@ def synthesize(reply, voice_name, speed):
         return None
 
 
+def audio_player(path):
+    """A plain browser audio player that starts as soon as it appears."""
+    data = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+    os.remove(path)
+    return (
+        "<p>🔊 Assistant voice</p>"
+        f"<audio controls autoplay style='width:100%' src='data:audio/mpeg;base64,{data}'></audio>"
+    )
+
+
 def answer(message, history, audio_input, voice_reply, voice_name, speed):
     """Yields (chatbot, textbox, microphone, voice player) so the screen updates in stages."""
     history = history or []
@@ -189,7 +200,7 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
     if voice_reply:
         audio_path = synthesize(reply, voice_name, speed)
         if audio_path:
-            yield gr.skip(), gr.skip(), gr.skip(), audio_path
+            yield gr.skip(), gr.skip(), gr.skip(), audio_player(audio_path)
 
 
 def answer_voice(message, history, audio_input, voice_reply, voice_name, speed):
@@ -210,46 +221,37 @@ with gr.Blocks(title="Groq Voice & Text Assistant") as demo:
         "<p>Type or talk. Replies appear as they are written and can be read aloud.</p></div>"
     )
 
-    with gr.Row():
-        with gr.Column(scale=3, min_width=360):
-            chatbot = gr.Chatbot(
-                height=500,
-                show_label=False,
-                placeholder="### How can I help?\nType below or record your voice.",
-            )
-            with gr.Row(equal_height=True):
-                message = gr.Textbox(
-                    placeholder="Type a message and press Enter…",
-                    show_label=False,
-                    container=False,
-                    scale=5,
-                )
-                send = gr.Button("Send ➤", variant="primary", scale=1, min_width=100, elem_id="send-btn")
-            gr.Examples(
-                examples=[
-                    "Explain machine learning in simple words",
-                    "Help me practise for a job interview",
-                    "मुझे आज के लिए एक प्रेरणादायक विचार बताइए",
-                ],
-                inputs=message,
-                label="Try one",
-            )
+    chatbot = gr.Chatbot(
+        height=420,
+        show_label=False,
+        placeholder="### How can I help?\nType a message or tap Record.",
+    )
+    audio_output = gr.HTML()
 
-        with gr.Column(scale=2, min_width=300):
-            audio_input = gr.Audio(
-                sources=["microphone", "upload"],
-                type="filepath",
-                label="Speak or upload (sends automatically)",
-            )
-            audio_output = gr.Audio(
-                label="Assistant voice", type="filepath", autoplay=True, interactive=False
-            )
-            with gr.Accordion("Voice settings", open=True):
-                voice_reply = gr.Checkbox(value=True, label="Speak assistant replies")
-                voice_name = gr.Dropdown(list(VOICES), value=DEFAULT_VOICE, label="Voice")
-                speed = gr.Slider(-30, 50, value=0, step=5, label="Speaking speed (%)")
-            clear = gr.Button("🗑️ Clear conversation")
-            gr.Markdown(f"Chat: `{MODEL}`  \nSpeech recognition: `{ASR_MODEL}`")
+    with gr.Row(equal_height=True):
+        message = gr.Textbox(
+            placeholder="Type your message…",
+            show_label=False,
+            container=False,
+            scale=5,
+        )
+        send = gr.Button("Send ➤", variant="primary", scale=1, min_width=100, elem_id="send-btn")
+
+    audio_input = gr.Audio(
+        sources=["microphone", "upload"],
+        type="filepath",
+        label="🎤 Speak (sends automatically)",
+    )
+
+    with gr.Row():
+        stop = gr.Button("⏹ Stop", variant="stop")
+        clear = gr.Button("🗑️ New chat")
+
+    with gr.Accordion("⚙️ Settings", open=False):
+        voice_reply = gr.Checkbox(value=True, label="Speak assistant replies")
+        voice_name = gr.Dropdown(list(VOICES), value=DEFAULT_VOICE, label="Voice")
+        speed = gr.Slider(-30, 50, value=0, step=5, label="Speaking speed (%)")
+        gr.Markdown(f"Chat: `{MODEL}`  \nSpeech recognition: `{ASR_MODEL}`")
 
     inputs = [message, chatbot, audio_input, voice_reply, voice_name, speed]
     outputs = [chatbot, message, audio_input, audio_output]
@@ -259,6 +261,8 @@ with gr.Blocks(title="Groq Voice & Text Assistant") as demo:
         # "change" fires once the recorded or uploaded file is actually available.
         audio_input.change(answer_voice, inputs=inputs, outputs=outputs),
     ]
+    # Stop ends the reply being written and removes the player, which stops the sound.
+    stop.click(lambda: "", outputs=audio_output, cancels=events)
     # Clearing also cancels a reply that is still being written.
     clear.click(clear_chat, outputs=outputs, cancels=events)
 
