@@ -255,8 +255,8 @@ with gr.Blocks(title="Groq Voice & Text Assistant") as demo:
 
 if __name__ == "__main__":
     demo.queue().launch(
-        # Local only by default. Set HOST=0.0.0.0 to allow other devices or for deployment.
-        server_name=os.getenv("HOST", "127.0.0.1"),
+        # Local only on your computer; open to the network on Render (which sets RENDER).
+        server_name=os.getenv("HOST", "0.0.0.0" if os.getenv("RENDER") else "127.0.0.1"),
         server_port=int(os.getenv("PORT", "7860")),
         theme=gr.themes.Soft(primary_hue="indigo", secondary_hue="violet"),
         css=CSS,
