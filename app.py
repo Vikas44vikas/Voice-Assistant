@@ -192,6 +192,14 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
             yield gr.skip(), gr.skip(), gr.skip(), audio_path
 
 
+def answer_voice(message, history, audio_input, voice_reply, voice_name, speed):
+    """Send audio as soon as it is ready. Ignore the event fired when the box is emptied."""
+    if not audio_input:
+        yield gr.skip(), gr.skip(), gr.skip(), gr.skip()
+        return
+    yield from answer(message, history, audio_input, voice_reply, voice_name, speed)
+
+
 def clear_chat():
     return [], "", None, None
 
@@ -231,7 +239,7 @@ with gr.Blocks(title="Groq Voice & Text Assistant") as demo:
             audio_input = gr.Audio(
                 sources=["microphone", "upload"],
                 type="filepath",
-                label="Speak (sends when you stop recording)",
+                label="Speak or upload (sends automatically)",
             )
             audio_output = gr.Audio(
                 label="Assistant voice", type="filepath", autoplay=True, interactive=False
@@ -248,7 +256,8 @@ with gr.Blocks(title="Groq Voice & Text Assistant") as demo:
     events = [
         send.click(answer, inputs=inputs, outputs=outputs),
         message.submit(answer, inputs=inputs, outputs=outputs),
-        audio_input.stop_recording(answer, inputs=inputs, outputs=outputs),
+        # "change" fires once the recorded or uploaded file is actually available.
+        audio_input.change(answer_voice, inputs=inputs, outputs=outputs),
     ]
     # Clearing also cancels a reply that is still being written.
     clear.click(clear_chat, outputs=outputs, cancels=events)
