@@ -5,6 +5,7 @@ load_dotenv(override=True)
 import base64
 import re
 import tempfile
+import time
 from pathlib import Path
 
 import gradio as gr
@@ -23,7 +24,7 @@ SYSTEM_PROMPT = """You are a helpful, clear, conversational AI assistant.
 Answer in the language used by the user unless they ask otherwise.
 For voice conversations, use natural spoken language and avoid unnecessary formatting."""
 
-SPOKEN_PROMPT = """Your reply will be read aloud. Keep it short (2 to 5 sentences) unless
+SPOKEN_PROMPT = """Your reply will be read aloud. Keep it short (1 to 3 sentences) unless
 the user asks for detail. Do not use markdown, tables, emojis or bullet points."""
 
 # "Multilingual" voices can speak many languages, including Hindi.
@@ -48,6 +49,24 @@ CSS = """
 #header h1, #header p { color: #ffffff !important; margin: 0; }
 #header p { opacity: .9; margin-top: 6px; }
 #send-btn { min-height: 52px; }
+"""
+
+
+# Starts every new voice reply. If the browser blocks it, the next tap or key press plays it.
+HEAD = """
+<script>
+new MutationObserver(() => {
+  const audio = document.querySelector("audio.voice-reply:not([data-started])");
+  if (!audio) return;
+  audio.dataset.started = "1";
+  audio.play().catch((err) => {
+    if (err.name !== "NotAllowedError") return;
+    const retry = () => { if (audio.isConnected) audio.play().catch(() => {}); };
+    document.addEventListener("pointerdown", retry, { once: true });
+    document.addEventListener("keydown", retry, { once: true });
+  });
+}).observe(document.documentElement, { childList: true, subtree: true });
+</script>
 """
 
 
@@ -137,7 +156,7 @@ def audio_player(path):
     os.remove(path)
     return (
         "<p>🔊 Assistant voice</p>"
-        f"<audio controls autoplay style='width:100%' src='data:audio/mpeg;base64,{data}'></audio>"
+        f"<audio class='voice-reply' controls autoplay style='width:100%' src='data:audio/mpeg;base64,{data}'></audio>"
     )
 
 
@@ -171,7 +190,10 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
     shown = history + [{"role": "user", "content": user_text}]
     yield shown, "", None, None  # show the question immediately
 
+    # GPT-OSS thinks before answering; "low" makes it start sooner.
+    extra = {"reasoning_effort": os.getenv("REASONING_EFFORT", "low")} if "gpt-oss" in MODEL else {}
     reply = ""
+    started = time.perf_counter()
     try:
         stream = client.chat.completions.create(
             model=MODEL,
@@ -179,10 +201,13 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
             temperature=0.7,
             max_completion_tokens=2048,
             stream=True,
+            **extra,
         )
         for chunk in stream:
             delta = chunk.choices[0].delta.content if chunk.choices else None
             if delta:
+                if not reply:
+                    print(f"First words after {time.perf_counter() - started:.1f}s")
                 reply += delta
                 yield (
                     shown + [{"role": "assistant", "content": reply}],
@@ -198,7 +223,10 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
         yield shown + [{"role": "assistant", "content": reply}], gr.skip(), gr.skip(), gr.skip()
 
     if voice_reply:
+        print(f"Full text after {time.perf_counter() - started:.1f}s")
+        voice_started = time.perf_counter()
         audio_path = synthesize(reply, voice_name, speed)
+        print(f"Voice created in {time.perf_counter() - voice_started:.1f}s")
         if audio_path:
             yield gr.skip(), gr.skip(), gr.skip(), audio_player(audio_path)
 
@@ -273,4 +301,5 @@ if __name__ == "__main__":
         server_port=int(os.getenv("PORT", "7860")),
         theme=gr.themes.Soft(primary_hue="indigo", secondary_hue="violet"),
         css=CSS,
+        head=HEAD,
     )
