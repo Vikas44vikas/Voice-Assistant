@@ -26,8 +26,17 @@ SYSTEM_PROMPT = """You are a helpful, clear, conversational AI assistant.
 Answer in the language used by the user unless they ask otherwise.
 For voice conversations, use natural spoken language and avoid unnecessary formatting."""
 
-SPOKEN_PROMPT = """Your reply will be read aloud. Keep it short (1 to 3 sentences) unless
-the user asks for detail. Do not use markdown, tables, emojis or bullet points."""
+SPOKEN_PROMPT = """Your reply will be read aloud. Use natural spoken sentences.
+Do not use tables or emojis."""
+
+LENGTH_PROMPTS = {
+    "Detailed": """Give a detailed, well-organized answer. Start with a direct answer in one
+short sentence, then explain how and why, give examples, and add useful tips or steps.
+Use short paragraphs, and headings or lists when they help. If the message is only a
+greeting or small talk, reply briefly.""",
+    "Short": "Keep the answer short: 1 to 3 sentences, unless the user asks for detail.",
+}
+DEFAULT_LENGTH = "Detailed"
 
 # "Multilingual" voices can speak many languages, including Hindi.
 VOICES = {
@@ -223,7 +232,7 @@ def audio_clips(reply_id, clips):
     return f"<p>🔊 Assistant voice (press Stop to silence)</p>{spans}"
 
 
-def answer(message, history, audio_input, voice_reply, voice_name, speed):
+def answer(message, history, audio_input, voice_reply, voice_name, speed, length=DEFAULT_LENGTH):
     """Yields (chatbot, textbox, microphone, voice player) so the screen updates in stages."""
     history = history or []
     user_text = (message or "").strip()
@@ -240,7 +249,9 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
     if not user_text:
         raise gr.Error("Type a message or record/upload your voice.")
 
-    system = SYSTEM_PROMPT + ("\n" + SPOKEN_PROMPT if voice_reply else "")
+    system = SYSTEM_PROMPT + "\n" + LENGTH_PROMPTS.get(length, LENGTH_PROMPTS[DEFAULT_LENGTH])
+    if voice_reply:
+        system += "\n" + SPOKEN_PROMPT
     messages = [{"role": "system", "content": system}]
     for item in history:
         if isinstance(item, dict) and item.get("role") in ("user", "assistant"):
@@ -293,7 +304,7 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
             model=MODEL,
             messages=messages,
             temperature=0.7,
-            max_completion_tokens=2048,
+            max_completion_tokens=4096,
             stream=True,
             **extra,
         )
@@ -342,12 +353,12 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
             gr.Warning("Some of the reply could not be spoken. See the terminal for details.")
 
 
-def answer_voice(message, history, audio_input, voice_reply, voice_name, speed):
+def answer_voice(message, history, audio_input, voice_reply, voice_name, speed, length):
     """Send audio as soon as it is ready. Ignore the event fired when the box is emptied."""
     if not audio_input:
         yield gr.skip(), gr.skip(), gr.skip(), gr.skip()
         return
-    yield from answer(message, history, audio_input, voice_reply, voice_name, speed)
+    yield from answer(message, history, audio_input, voice_reply, voice_name, speed, length)
 
 
 def clear_chat():
@@ -387,12 +398,13 @@ with gr.Blocks(title="Groq Voice & Text Assistant") as demo:
         clear = gr.Button("🗑️ New chat")
 
     with gr.Accordion("⚙️ Settings", open=False):
+        length = gr.Radio(list(LENGTH_PROMPTS), value=DEFAULT_LENGTH, label="Answer length")
         voice_reply = gr.Checkbox(value=True, label="Speak assistant replies")
         voice_name = gr.Dropdown(list(VOICES), value=DEFAULT_VOICE, label="Voice")
         speed = gr.Slider(-30, 50, value=0, step=5, label="Speaking speed (%)")
         gr.Markdown(f"Chat: `{MODEL}`  \nSpeech recognition: `{ASR_MODEL}`")
 
-    inputs = [message, chatbot, audio_input, voice_reply, voice_name, speed]
+    inputs = [message, chatbot, audio_input, voice_reply, voice_name, speed, length]
     outputs = [chatbot, message, audio_input, audio_output]
     events = [
         send.click(answer, inputs=inputs, outputs=outputs),
