@@ -6,6 +6,8 @@ import base64
 import re
 import tempfile
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gradio as gr
@@ -40,6 +42,11 @@ VOICES = {
 }
 DEFAULT_VOICE = next(iter(VOICES))
 
+# Speech is made in background threads, so the text keeps streaming meanwhile.
+TTS_POOL = ThreadPoolExecutor(max_workers=4)
+EDGE_RETRY_AFTER = 300  # seconds to use the backup voice after edge-tts fails
+edge_failed_at = None
+
 CSS = """
 .gradio-container { max-width: 760px !important; margin: 0 auto !important; }
 #header {
@@ -52,20 +59,53 @@ CSS = """
 """
 
 
-# Starts every new voice reply. If the browser blocks it, the next tap or key press plays it.
+# Plays the voice clips one after another. Removing the clips from the page stops the sound.
+# If the browser blocks autoplay, the next tap or key press starts it.
 HEAD = """
 <script>
-new MutationObserver(() => {
-  const audio = document.querySelector("audio.voice-reply:not([data-started])");
-  if (!audio) return;
-  audio.dataset.started = "1";
-  audio.play().catch((err) => {
-    if (err.name !== "NotAllowedError") return;
-    const retry = () => { if (audio.isConnected) audio.play().catch(() => {}); };
-    document.addEventListener("pointerdown", retry, { once: true });
-    document.addEventListener("keydown", retry, { once: true });
-  });
-}).observe(document.documentElement, { childList: true, subtree: true });
+(() => {
+  const player = new Audio();
+  let replyId = null, queue = [], next = 0, busy = false;
+
+  const playNext = () => {
+    if (busy || next >= queue.length) return;
+    busy = true;
+    player.src = queue[next++];
+    start();
+  };
+
+  const start = () => {
+    player.play().catch((err) => {
+      if (err.name === "AbortError") return;
+      if (err.name !== "NotAllowedError") { busy = false; playNext(); return; }
+      const id = replyId;
+      const retry = () => {
+        document.removeEventListener("pointerdown", retry);
+        document.removeEventListener("keydown", retry);
+        if (id === replyId) start();
+      };
+      document.addEventListener("pointerdown", retry);
+      document.addEventListener("keydown", retry);
+    });
+  };
+
+  const finished = () => { busy = false; playNext(); };
+  player.addEventListener("ended", finished);
+  player.addEventListener("error", finished);
+
+  const reset = (id) => {
+    player.pause();
+    replyId = id; queue = []; next = 0; busy = false;
+  };
+
+  new MutationObserver(() => {
+    const clips = document.querySelectorAll("span.tts-clip");
+    if (!clips.length) { if (replyId !== null) reset(null); return; }
+    if (clips[0].dataset.reply !== replyId) reset(clips[0].dataset.reply);
+    for (let i = queue.length; i < clips.length; i++) queue.push(clips[i].dataset.src);
+    playNext();
+  }).observe(document.documentElement, { childList: true, subtree: true });
+})();
 </script>
 """
 
@@ -119,45 +159,68 @@ def clean_for_speech(text):
     return re.sub(r"[ \t]+", " ", text).strip()
 
 
-def new_mp3_path():
+# End of a sentence: punctuation followed by space, CJK punctuation, or a new line.
+SENTENCE_END = re.compile(r"[.!?।]+[\"')\]*_]*\s+|[。！？]|\n+")
+
+
+def split_ready(buffer, first):
+    """Return (text ready to speak, text still waiting for more words)."""
+    # The first piece is short so speech starts early; later pieces are longer and smoother.
+    minimum = 12 if first else 80
+    for match in SENTENCE_END.finditer(buffer):
+        end = match.end()
+        # Never cut inside a code block, and don't send tiny pieces such as "1."
+        if end >= minimum and buffer[:end].count("```") % 2 == 0:
+            return buffer[:end], buffer[end:]
+    # A long opening sentence: start speaking at a comma instead of waiting for the end.
+    if first and len(buffer) > 100 and "```" not in buffer:
+        match = re.compile(r"[,;:]\s+").search(buffer, 40)
+        if match:
+            return buffer[:match.end()], buffer[match.end():]
+    return "", buffer
+
+
+def synthesize(text, voice_name, speed):
+    """Return (mp3 bytes or None, problem or None). Runs in a background thread."""
+    global edge_failed_at
     with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as f:
-        return f.name
-
-
-def synthesize(reply, voice_name, speed):
-    """Return an mp3 path, or None. A speech failure never loses the text reply."""
-    text = clean_for_speech(reply)
-    if not text:
-        return None
-    path = new_mp3_path()
-
-    if edge_tts is not None:
-        try:
-            voice = VOICES.get(voice_name, VOICES[DEFAULT_VOICE])
-            edge_tts.Communicate(text, voice, rate=f"{int(speed):+d}%").save_sync(path)
-            return path
-        except Exception as exc:
-            print(f"edge-tts failed, using gTTS instead: {exc}")
-
+        path = f.name
+    started = time.perf_counter()
     try:
+        edge_ok = edge_failed_at is None or time.monotonic() - edge_failed_at > EDGE_RETRY_AFTER
+        if edge_tts is not None and edge_ok:
+            try:
+                voice = VOICES.get(voice_name, VOICES[DEFAULT_VOICE])
+                edge_tts.Communicate(
+                    text, voice, rate=f"{int(speed):+d}%",
+                    connect_timeout=4, receive_timeout=10,  # give up quickly
+                ).save_sync(path)
+                edge_failed_at = None
+                print(f"edge-tts: {len(text)} characters in {time.perf_counter() - started:.1f}s")
+                return Path(path).read_bytes(), None
+            except Exception as exc:
+                edge_failed_at = time.monotonic()
+                print(f"edge-tts failed after {time.perf_counter() - started:.1f}s, using gTTS: {exc!r}")
+
         lang = "hi" if re.search(r"[ऀ-ॿ]", text) else "en"
-        gTTS(text=text, lang=lang).save(path)
-        gr.Warning("Using the basic backup voice. Check that edge-tts is installed and up to date.")
-        return path
+        gTTS(text=text, lang=lang, timeout=10).save(path)
+        print(f"gTTS: {len(text)} characters, ready after {time.perf_counter() - started:.1f}s")
+        return Path(path).read_bytes(), "backup"
     except Exception as exc:
+        print(f"Speech generation failed: {exc!r}")
+        return None, str(exc)
+    finally:
         os.remove(path)
-        gr.Warning(f"The text reply is ready, but speech generation failed: {exc}")
-        return None
 
 
-def audio_player(path):
-    """A plain browser audio player that starts as soon as it appears."""
-    data = base64.b64encode(Path(path).read_bytes()).decode("ascii")
-    os.remove(path)
-    return (
-        "<p>🔊 Assistant voice</p>"
-        f"<audio class='voice-reply' controls autoplay style='width:100%' src='data:audio/mpeg;base64,{data}'></audio>"
+def audio_clips(reply_id, clips):
+    """All clips made so far. The script in HEAD plays only the ones it has not queued yet."""
+    spans = "".join(
+        f"<span class='tts-clip' hidden data-reply='{reply_id}' "
+        f"data-src='data:audio/mpeg;base64,{base64.b64encode(clip).decode('ascii')}'></span>"
+        for clip in clips
     )
+    return f"<p>🔊 Assistant voice (press Stop to silence)</p>{spans}"
 
 
 def answer(message, history, audio_input, voice_reply, voice_name, speed):
@@ -194,6 +257,37 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
     extra = {"reasoning_effort": os.getenv("REASONING_EFFORT", "low")} if "gpt-oss" in MODEL else {}
     reply = ""
     started = time.perf_counter()
+
+    reply_id = uuid.uuid4().hex
+    buffer = ""      # words not yet sent to speech
+    jobs = []        # speech jobs, in speaking order
+    clips = []       # finished audio, in speaking order
+    done = 0         # how many jobs have been collected
+    problems = set()
+
+    def speak(piece):
+        text = clean_for_speech(piece)
+        if re.search(r"\w", text):
+            jobs.append(TTS_POOL.submit(synthesize, text, voice_name, speed))
+
+    def collect(wait=False):
+        """Take finished jobs in order. Return True if there is new audio."""
+        nonlocal done
+        added = False
+        while done < len(jobs) and (wait or jobs[done].done()):
+            data, problem = jobs[done].result()
+            done += 1
+            if problem:
+                problems.add(problem)
+            if data:
+                if not clips:
+                    print(f"First audio after {time.perf_counter() - started:.1f}s")
+                clips.append(data)
+                added = True
+            if wait and added:
+                break  # send this clip now, then wait for the next one
+        return added
+
     try:
         stream = client.chat.completions.create(
             model=MODEL,
@@ -209,26 +303,43 @@ def answer(message, history, audio_input, voice_reply, voice_name, speed):
                 if not reply:
                     print(f"First words after {time.perf_counter() - started:.1f}s")
                 reply += delta
+                if voice_reply:
+                    buffer += delta
+                    while True:
+                        piece, buffer = split_ready(buffer, first=not jobs)
+                        if not piece:
+                            break
+                        speak(piece)
+                player = audio_clips(reply_id, clips) if collect() else gr.skip()
                 yield (
                     shown + [{"role": "assistant", "content": reply}],
-                    gr.skip(), gr.skip(), gr.skip(),
+                    gr.skip(), gr.skip(), player,
                 )
     except Exception as exc:
+        for job in jobs:
+            job.cancel()
         gr.Warning(f"The chat request failed: {exc}")
         yield history, user_text, None, None  # put the question back so it can be resent
         return
 
     if not reply:
-        reply = "I couldn't generate a response."
+        reply = buffer = "I couldn't generate a response."
         yield shown + [{"role": "assistant", "content": reply}], gr.skip(), gr.skip(), gr.skip()
 
     if voice_reply:
         print(f"Full text after {time.perf_counter() - started:.1f}s")
-        voice_started = time.perf_counter()
-        audio_path = synthesize(reply, voice_name, speed)
-        print(f"Voice created in {time.perf_counter() - voice_started:.1f}s")
-        if audio_path:
-            yield gr.skip(), gr.skip(), gr.skip(), audio_player(audio_path)
+        speak(buffer)  # whatever is left after the last full sentence
+        try:
+            while done < len(jobs):
+                if collect(wait=True):
+                    yield gr.skip(), gr.skip(), gr.skip(), audio_clips(reply_id, clips)
+        finally:
+            for job in jobs:  # on Stop, drop speech that has not started yet
+                job.cancel()
+        if "backup" in problems:
+            gr.Warning("Using the basic backup voice. See the terminal for the edge-tts error.")
+        if problems - {"backup"}:
+            gr.Warning("Some of the reply could not be spoken. See the terminal for details.")
 
 
 def answer_voice(message, history, audio_input, voice_reply, voice_name, speed):
@@ -289,7 +400,7 @@ with gr.Blocks(title="Groq Voice & Text Assistant") as demo:
         # "change" fires once the recorded or uploaded file is actually available.
         audio_input.change(answer_voice, inputs=inputs, outputs=outputs),
     ]
-    # Stop ends the reply being written and removes the player, which stops the sound.
+    # Stop ends the reply being written and removes the clips, which stops the sound.
     stop.click(lambda: "", outputs=audio_output, cancels=events)
     # Clearing also cancels a reply that is still being written.
     clear.click(clear_chat, outputs=outputs, cancels=events)
