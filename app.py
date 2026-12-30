@@ -69,12 +69,13 @@ CSS = """
 
 
 # Plays the voice clips one after another. Removing the clips from the page stops the sound.
-# If the browser blocks autoplay, the next tap or key press starts it.
+# Phones only allow sound after a tap, so the first tap "unlocks" the player.
 HEAD = """
 <script>
 (() => {
+  const SILENCE = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA";
   const player = new Audio();
-  let replyId = null, queue = [], next = 0, busy = false;
+  let replyId = null, queue = [], next = 0, busy = false, unlocked = false;
 
   const playNext = () => {
     if (busy || next >= queue.length) return;
@@ -85,18 +86,21 @@ HEAD = """
 
   const start = () => {
     player.play().catch((err) => {
-      if (err.name === "AbortError") return;
-      if (err.name !== "NotAllowedError") { busy = false; playNext(); return; }
-      const id = replyId;
-      const retry = () => {
-        document.removeEventListener("pointerdown", retry);
-        document.removeEventListener("keydown", retry);
-        if (id === replyId) start();
-      };
-      document.addEventListener("pointerdown", retry);
-      document.addEventListener("keydown", retry);
+      // Blocked or interrupted: wait, the next tap will start it.
+      if (err.name === "AbortError" || err.name === "NotAllowedError") return;
+      busy = false;
+      playNext();
     });
   };
+
+  const unlock = () => {
+    if (busy) { if (player.paused) start(); return; }
+    if (unlocked) return;
+    player.src = SILENCE;
+    player.play().then(() => { unlocked = true; }).catch(() => {});
+  };
+  ["click", "touchend", "keydown"].forEach(
+    (name) => document.addEventListener(name, unlock, true));
 
   const finished = () => { busy = false; playNext(); };
   player.addEventListener("ended", finished);
@@ -422,6 +426,8 @@ if __name__ == "__main__":
         # Local only on your computer; open to the network on Render (which sets RENDER).
         server_name=os.getenv("HOST", "0.0.0.0" if os.getenv("RENDER") else "127.0.0.1"),
         server_port=int(os.getenv("PORT", "7860")),
+        # Set SHARE=1 to get a temporary public https link for testing on a phone.
+        share=os.getenv("SHARE") == "1",
         theme=gr.themes.Soft(primary_hue="indigo", secondary_hue="violet"),
         css=CSS,
         head=HEAD,
